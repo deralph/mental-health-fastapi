@@ -1,0 +1,14 @@
+.env
+project.db
+data
+postman
+esticore-pair.pem
+__pycache__/
+*.pyc
+__pycache__
+__pycache__/
+*.py[cod]
+/venv
+.kiro
+/esticore-backende
+ecadoc-pair.pem
