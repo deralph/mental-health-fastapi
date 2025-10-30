@@ -1,68 +1,41 @@
-"""
-Fixed and improved FastAPI app for the Mental Health Chatbot.
-Notes:
- - Loads .env relative to this file (so your .env next to app.py will be found).
- - Validates OPENAI_API_KEY and creates OpenAI client.
- - Startup loads and normalizes embeddings from knowledge_base.KNOWLEDGE_BASE.
- - Robust error handling for embeddings/chat calls.
- - Fixed catch-all route and minor bugs.
- - Run with: `uvicorn app:app --reload --port 8000`
-
-Dependencies:
- pip install fastapi uvicorn python-dotenv numpy openai pydantic
- (adjust package names to match the OpenAI SDK you use)
-"""
-
+"""Chat service for the mental health assistant."""
 from __future__ import annotations
 
+import logging
 import os
 import time
-import logging
 from pathlib import Path
-from typing import List, Optional, Dict, Any
+from typing import Any, Dict, List, Optional
 
-from dotenv import load_dotenv
 import numpy as np
+import requests
+from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
+from openai import OpenAI
 from pydantic import BaseModel, Field
 
-# OpenAI Python client (ensure you have the correct package/version installed)
-from openai import OpenAI
-
-# ---- Load knowledge base (pure Python, no Hyperon) ----
-# Must be in the same folder:
-#   knowledge_base.py  -> defines KNOWLEDGE_BASE: List[dict]
-try:
-    from knowledge_base import KNOWLEDGE_BASE  # type: ignore
-except Exception as e:
-    KNOWLEDGE_BASE = []  # will be validated at startup
-
-# ---- load .env relative to this file (safer when running from different cwd) ----
 BASE_DIR = Path(__file__).resolve().parent
 dotenv_path = BASE_DIR / ".env"
 if dotenv_path.exists():
     load_dotenv(dotenv_path=dotenv_path)
 else:
-    # fallback to default loader (environment-only)
     load_dotenv()
 
-# ---- Environment & OpenAI ----
 OPENAI_API_KEY = os.getenv("OPENAI_API_KEY")
 if not OPENAI_API_KEY:
     raise RuntimeError("Set OPENAI_API_KEY env var before starting the server (check .env or env vars)")
 
-# create OpenAI client
+KB_SERVICE_URL = os.getenv("KB_SERVICE_URL", "http://localhost:8001")
+
 client = OpenAI(api_key=OPENAI_API_KEY)
 
-# ---- FastAPI app ----
 app = FastAPI(
-    title="Mental Health Chatbot API",
-    description="RAG over knowledge_base.py with OpenAI embeddings + chat",
-    version="1.0.0",
+    title="Mental Health Chat Service",
+    description="RAG chat API that fetches its knowledge base from the kb_service.",
+    version="2.0.0",
 )
 
-# CORS (adjust origins as needed)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -71,13 +44,11 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# ---- Globals initialized at startup ----
 EMBEDDING_DIM: int = 0
-EMB_MATRIX: Optional[np.ndarray] = None  # normalized embeddings [N, d]
-KB_ITEMS: List[Dict[str, Any]] = []      # mirrors KNOWLEDGE_BASE (filtered if needed)
+EMB_MATRIX: Optional[np.ndarray] = None
+KB_ITEMS: List[Dict[str, Any]] = []
 
 
-# ========= Models =========
 class ChatRequest(BaseModel):
     query: str = Field(..., description="User question")
     top_k: int = Field(3, ge=1, le=10, description="How many chunks to retrieve")
@@ -103,8 +74,6 @@ class ChatResponse(BaseModel):
     timing_ms: float
 
 
-# ========= Helpers =========
-
 def _normalize_rows(mat: np.ndarray) -> np.ndarray:
     norms = np.linalg.norm(mat, axis=1, keepdims=True)
     norms[norms == 0] = 1.0
@@ -112,27 +81,21 @@ def _normalize_rows(mat: np.ndarray) -> np.ndarray:
 
 
 def _get_query_embedding(text: str, model: str) -> np.ndarray:
-    """Call OpenAI to get an embedding and return a normalized numpy vector."""
     resp = client.embeddings.create(model=model, input=text)
-    # response shape assumed: resp.data[0].embedding
     vec = np.array(resp.data[0].embedding, dtype=np.float32)
-    n = np.linalg.norm(vec)
-    if n == 0:
+    norm = np.linalg.norm(vec)
+    if norm == 0:
         return vec
-    return vec / n
+    return vec / norm
 
 
-def _semantic_search(
-    query: str, top_k: int, threshold: float, embed_model: str
-) -> List[Dict[str, Any]]:
-    global EMB_MATRIX, KB_ITEMS
-    if EMB_MATRIX is None or len(KB_ITEMS) == 0:
+def _semantic_search(query: str, top_k: int, threshold: float, embed_model: str) -> List[Dict[str, Any]]:
+    if EMB_MATRIX is None or not KB_ITEMS:
         raise RuntimeError("Embeddings matrix not initialized on startup")
 
     q_emb = _get_query_embedding(query, model=embed_model)
-    scores = EMB_MATRIX @ q_emb  # cosine because both are normalized
+    scores = EMB_MATRIX @ q_emb
 
-    # pick more than top_k, then apply threshold + trim
     idxs = np.argsort(-scores)[: top_k * 3]
     results: List[Dict[str, Any]] = []
     for i in idxs:
@@ -178,49 +141,65 @@ def _safety_footer() -> str:
     )
 
 
-# ========= FastAPI Lifecycle =========
+def _load_knowledge_base() -> List[Dict[str, Any]]:
+    url = f"{KB_SERVICE_URL.rstrip('/')}/knowledge-base"
+    try:
+        response = requests.get(url, timeout=120)
+        response.raise_for_status()
+    except requests.RequestException as exc:  # pragma: no cover - runtime guard
+        raise RuntimeError(f"Failed to fetch knowledge base from {url}: {exc}") from exc
+
+    payload = response.json()
+    if isinstance(payload, dict) and "knowledge_base" in payload:
+        kb_data = payload["knowledge_base"]
+    else:
+        kb_data = payload
+
+    if not isinstance(kb_data, list):
+        raise RuntimeError("Knowledge base response has unexpected format")
+
+    return kb_data
+
+
 @app.on_event("startup")
-def _startup():
+def _startup() -> None:
     global KB_ITEMS, EMB_MATRIX, EMBEDDING_DIM
 
-    logging.info("startup: loading knowledge base and embeddings")
+    logging.info("startup: fetching knowledge base from kb_service")
+    kb_items = _load_knowledge_base()
 
-    if not KNOWLEDGE_BASE:
-        raise RuntimeError("KNOWLEDGE_BASE is empty. Ensure knowledge_base.py is present and populated.")
+    if not kb_items:
+        raise RuntimeError("Received empty knowledge base from kb_service")
 
-    # Ensure consistent dimension; keep only rows with the modal dimension
     dims: Dict[int, int] = {}
-    for it in KNOWLEDGE_BASE:
-        d = len(it.get("embedding", []))
+    for item in kb_items:
+        d = len(item.get("embedding", []))
         dims[d] = dims.get(d, 0) + 1
 
-    # choose the most common dim (ignore 0-length embeddings)
     dims_filtered = {k: v for k, v in dims.items() if k > 0}
     if not dims_filtered:
-        raise RuntimeError("No non-empty embeddings found in knowledge base.")
+        raise RuntimeError("No non-empty embeddings found in knowledge base")
 
-    EMBEDDING_DIM = max(dims_filtered, key=lambda k: dims_filtered[k])
-
-    filtered = [it for it in KNOWLEDGE_BASE if len(it.get("embedding", [])) == EMBEDDING_DIM]
+    EMBEDDING_DIM = max(dims_filtered, key=dims_filtered.get)
+    filtered = [item for item in kb_items if len(item.get("embedding", [])) == EMBEDDING_DIM]
 
     if not filtered:
-        raise RuntimeError("No embeddings with a consistent dimension found in knowledge base.")
+        raise RuntimeError("No embeddings with a consistent dimension found in knowledge base")
 
     KB_ITEMS = filtered
-    emb_matrix = np.array([it["embedding"] for it in KB_ITEMS], dtype=np.float32)
+    emb_matrix = np.array([item["embedding"] for item in KB_ITEMS], dtype=np.float32)
     EMB_MATRIX = _normalize_rows(emb_matrix)
 
-    logging.info(f"[startup] Loaded {len(KB_ITEMS)} KB items with dim={EMBEDDING_DIM}")
+    logging.info("[startup] Loaded %d KB items with dim=%d", len(KB_ITEMS), EMBEDDING_DIM)
 
 
-# ========= Endpoints =========
 @app.get("/health")
-def health():
+def health() -> Dict[str, Any]:
     return {"status": "ok", "kb_items": len(KB_ITEMS), "embedding_dim": EMBEDDING_DIM}
 
 
 @app.post("/chat", response_model=ChatResponse)
-def chat(payload: ChatRequest):
+def chat(payload: ChatRequest) -> ChatResponse:
     t0 = time.time()
 
     try:
@@ -230,9 +209,9 @@ def chat(payload: ChatRequest):
             threshold=payload.threshold,
             embed_model=payload.embed_model,
         )
-    except Exception as e:
+    except Exception as exc:  # pragma: no cover - runtime error handling
         logging.exception("Embedding/search error")
-        raise HTTPException(status_code=500, detail=f"Embedding/search error: {e}")
+        raise HTTPException(status_code=500, detail=f"Embedding/search error: {exc}")
 
     messages = _build_messages(payload.query, results)
 
@@ -243,24 +222,17 @@ def chat(payload: ChatRequest):
             temperature=payload.temperature,
             max_tokens=payload.max_tokens,
         )
-        # robust extraction of text from returned choice
         choice = completion.choices[0]
-        # new SDK may return .message.content or .message['content']
-        answer = ""
         try:
-            # try attribute style
             answer = choice.message.content
         except Exception:
-            # try dict-like fallback
             try:
-                answer = choice["message"]["content"]  # type: ignore
+                answer = choice["message"]["content"]  # type: ignore[index]
             except Exception:
-                # last-resort fallbacks
                 answer = getattr(choice, "text", "") or ""
-
-    except Exception as e:
+    except Exception as exc:  # pragma: no cover - runtime error handling
         logging.exception("OpenAI chat error")
-        raise HTTPException(status_code=500, detail=f"OpenAI chat error: {e}")
+        raise HTTPException(status_code=500, detail=f"OpenAI chat error: {exc}")
 
     if payload.safety_note:
         answer = f"{answer}{_safety_footer()}"
@@ -283,14 +255,12 @@ def chat(payload: ChatRequest):
     )
 
 
-# catch-all route (fixed) - useful for single-page-app fallback in some deployments
 @app.get("/{full_path:path}")
-def any_route(full_path: str):
+def any_route(full_path: str) -> Dict[str, Any]:
     return {"status": "ok", "any_route": True, "path": full_path}
 
 
-# allow running directly for local dev
-if __name__ == "__main__":
+if __name__ == "__main__":  # pragma: no cover - manual execution helper
     import uvicorn
 
     uvicorn.run("app:app", host="0.0.0.0", port=8000, reload=True)
